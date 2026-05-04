@@ -385,6 +385,46 @@ class ConstraintEngine:
     # SUMMARY: Human-readable recourse advice
     # ================================================================
 
+    # Human-readable names for features
+    FEATURE_LABELS = {
+        'loan_amnt': 'Loan Amount',
+        'term': 'Loan Term (months)',
+        'int_rate': 'Interest Rate',
+        'installment': 'Monthly Installment',
+        'grade': 'Credit Grade',
+        'sub_grade': 'Credit Sub-Grade',
+        'emp_length': 'Employment Length (years)',
+        'home_ownership': 'Home Ownership',
+        'annual_inc': 'Annual Income',
+        'verification_status': 'Verification Status',
+        'purpose': 'Loan Purpose',
+        'dti': 'Debt-to-Income Ratio',
+        'delinq_2yrs': 'Delinquencies (2yr)',
+        'inq_last_6mths': 'Inquiries (6mo)',
+        'open_acc': 'Open Accounts',
+        'pub_rec': 'Public Records',
+        'revol_bal': 'Revolving Balance',
+        'revol_util': 'Revolving Utilization (%)',
+        'total_acc': 'Total Accounts',
+        'fico_range_low': 'FICO (low)',
+        'fico_range_high': 'FICO (high)',
+    }
+
+    @staticmethod
+    def _fmt_val(name: str, val) -> str:
+        """Format a feature value for display."""
+        if isinstance(val, str):
+            return val
+        if name in ('annual_inc', 'loan_amnt', 'revol_bal', 'installment'):
+            return f"${val:,.0f}"
+        if name in ('int_rate', 'revol_util', 'dti'):
+            return f"{val:.1f}%"
+        if isinstance(val, float) and val == int(val):
+            return str(int(val))
+        if isinstance(val, float):
+            return f"{val:.1f}"
+        return str(val)
+
     def generate_advice(
         self,
         original: pd.Series,
@@ -392,9 +432,12 @@ class ConstraintEngine:
     ) -> str:
         """
         Generate human-readable advice from a counterfactual.
+
+        Skips causal-derived features (installment, revol_util) since
+        those change automatically as a consequence of other actions.
         """
-        lines = ["📋 YOUR ROADMAP TO APPROVAL:"]
-        lines.append("=" * 40)
+        action_lines = []
+        consequence_lines = []
 
         step = 1
         for name, meta in self.features.items():
@@ -407,26 +450,50 @@ class ConstraintEngine:
             if orig_val == cf_val:
                 continue
 
-            reason = meta.get('reason', '')
+            label = self.FEATURE_LABELS.get(name, name)
+            orig_fmt = self._fmt_val(name, orig_val)
+            cf_fmt = self._fmt_val(name, cf_val)
+
+            # Causal-derived features are consequences, not user actions
+            if name in self.causal_derived_features:
+                consequence_lines.append(
+                    f"  → {label} will automatically adjust: "
+                    f"{orig_fmt} → {cf_fmt}"
+                )
+                continue
+
             if meta['type'] == 'continuous':
-                direction = "Increase" if cf_val > orig_val else "Decrease"
-                lines.append(
-                    f"  Step {step}: {direction} your {name} "
-                    f"from {orig_val} to {cf_val}"
+                direction = "Increase" if cf_val > orig_val else "Reduce"
+                action_lines.append(
+                    f"  Step {step}: {direction} {label} "
+                    f"from {orig_fmt} to {cf_fmt}"
                 )
             else:
-                lines.append(
-                    f"  Step {step}: Change {name} from '{orig_val}' to '{cf_val}'"
+                action_lines.append(
+                    f"  Step {step}: Change {label} "
+                    f"from '{orig_val}' to '{cf_val}'"
                 )
 
             step += 1
 
-        if step == 1:
+        lines = ["YOUR ROADMAP TO APPROVAL"]
+        lines.append("─" * 36)
+
+        if action_lines:
+            lines.extend(action_lines)
+        else:
             lines.append("  No changes needed — you should already qualify!")
 
+        if consequence_lines:
+            lines.append("")
+            lines.append("  Automatic consequences:")
+            lines.extend(consequence_lines)
+
         cost = self.compute_actionability_cost(original, counterfactual)
-        lines.append(f"\n  Difficulty Score: {cost['total_cost']:.1f}")
-        lines.append(f"  Features to change: {cost['num_features_changed']}")
+        num_actions = step - 1
+        lines.append("")
+        lines.append(f"  Difficulty Score: {cost['total_cost']:.1f}")
+        lines.append(f"  Actions required: {num_actions}")
 
         return "\n".join(lines)
 
