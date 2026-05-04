@@ -33,3 +33,6 @@ Thumbs.db
 
 # Results (regenerable)
 results/*.json
+
+# Secrets
+.env
