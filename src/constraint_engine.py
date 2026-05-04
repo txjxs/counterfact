@@ -49,6 +49,15 @@ class ConstraintEngine:
         self.integer_features = self.config.get('integer_features', [])
         self.categorical_ordering = self.config.get('categorical_ordering', {})
 
+        # Features that are the "affected" side of a causal link are derived
+        # values (e.g., installment = f(loan_amnt, int_rate, term)).
+        # They may be marked immutable (user can't control them directly)
+        # but SHOULD change when their trigger changes. Exempt from
+        # immutability enforcement in validate/fix.
+        self.causal_derived_features = {
+            link['affected'] for link in self.causal_links
+        }
+
     # ================================================================
     # PRE-GENERATION: Build constraints for DiCE
     # ================================================================
@@ -64,10 +73,16 @@ class ConstraintEngine:
         ]
 
     def get_immutable_features(self) -> List[str]:
-        """Return list of features that CANNOT change."""
+        """Return list of features that CANNOT change.
+
+        Excludes causal-derived features (e.g., installment) which are
+        marked immutable (user can't control directly) but legitimately
+        change as a consequence of their trigger feature changing.
+        """
         return [
             name for name, meta in self.features.items()
             if meta.get('actionability') == 'immutable'
+            and name not in self.causal_derived_features
         ]
 
     def get_permitted_ranges(self, original_instance: pd.Series) -> Dict:

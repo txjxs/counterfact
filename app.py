@@ -102,4 +102,4 @@ with col4:
 
 st.markdown("### Navigate")
 st.page_link("pages/1_Individual_Recourse.py", label="Individual Recourse — Live single-user demo", icon="🔍")
-st.page_link("pages/2_Batch_Evaluation.py", label="Batch Evaluation — 1,000-user results dashboard", icon="📊")
+st.page_link("pages/2_Batch_Evaluation.py", label="Batch Evaluation — Results dashboard (naive vs constrained)", icon="📊")

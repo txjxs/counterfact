@@ -4,12 +4,15 @@ Pre-compute batch evaluation results for the Streamlit dashboard.
 Runs both constrained and naive DiCE on N rejected users and saves
 results to results/batch_eval.json.
 
-Parallelized for Apple Silicon — uses multiprocessing to leverage all CPU cores.
+Memory-optimized for 8GB machines: passes a stratified 10K subsample
+of X_train to DiCE workers (with boundary rows to preserve exact
+min/max). The trained model is unchanged.
 
 Usage:
     python scripts/precompute_eval.py --n-users 50    # Quick test
-    python scripts/precompute_eval.py --n-users 1000  # Full eval
-    python scripts/precompute_eval.py --n-users 1000 --workers 6  # Custom core count
+    python scripts/precompute_eval.py --n-users 200   # Thesis eval
+    python scripts/precompute_eval.py --n-users 200 --workers 4
+    python scripts/precompute_eval.py --n-users 200 --skip-naive  # Reuse cached naive
 """
 
 import sys
@@ -18,7 +21,6 @@ import argparse
 import time
 import multiprocessing as mp
 from pathlib import Path
-from functools import partial
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -26,46 +28,105 @@ import numpy as np
 import pandas as pd
 
 
-# ── Worker functions (each process builds its own DiCE instance) ─────────
+# ── Sampling helper ──────────────────────────────────────────────────────
 
-def _worker_init_constrained(model_path, X_train_path, meta_json, config_path):
+def create_dice_sample(X_train, y_train, meta, sample_size=10000):
+    """
+    Create a memory-efficient stratified subsample for DiCE workers.
+
+    DiCE's genetic algorithm only uses the training data for:
+    1. normalize_data() — reads min()/max() per feature
+    2. build_KD_tree() — nearest-neighbor search (Level 3 only)
+    3. Feature range / categorical level computation
+
+    We create a stratified sample preserving the class distribution,
+    then inject 2 boundary rows with the exact min/max of the full
+    dataset so DiCE's normalization is identical to using all 661K rows.
+
+    Returns (X_sample, sample_path) where sample_path is a temp parquet.
+    """
+    from sklearn.model_selection import train_test_split
+
+    actual_size = min(sample_size, len(X_train))
+    X_sample, _, y_sample, _ = train_test_split(
+        X_train, y_train, train_size=actual_size,
+        stratify=y_train, random_state=42
+    )
+
+    # Inject boundary rows: one with all mins, one with all maxes
+    min_row = {}
+    max_row = {}
+    for col in X_sample.columns:
+        if col in meta['continuous']:
+            min_row[col] = float(X_train[col].min())
+            max_row[col] = float(X_train[col].max())
+        else:
+            # Categorical: use most common value
+            min_row[col] = X_train[col].mode().iloc[0]
+            max_row[col] = X_train[col].mode().iloc[0]
+
+    boundary_df = pd.DataFrame([min_row, max_row])
+    X_sample = pd.concat([X_sample, boundary_df], ignore_index=True)
+
+    # Verify min/max match
+    for col in meta['continuous']:
+        assert X_sample[col].min() == X_train[col].min(), f"min mismatch on {col}"
+        assert X_sample[col].max() == X_train[col].max(), f"max mismatch on {col}"
+
+    # Save to temp parquet
+    sample_path = str(Path("data/_worker_dice_sample.parquet").resolve())
+    X_sample.to_parquet(sample_path)
+
+    full_mb = X_train.memory_usage(deep=True).sum() / 1024**2
+    samp_mb = X_sample.memory_usage(deep=True).sum() / 1024**2
+    print(f"  DiCE sample: {len(X_sample):,} rows ({samp_mb:.1f} MB) "
+          f"vs full: {len(X_train):,} rows ({full_mb:.1f} MB)")
+    print(f"  Memory per worker: ~{samp_mb + 50:.0f} MB (model + DiCE + sample)")
+    print(f"  Min/max boundary rows injected — normalization identical to full data")
+
+    return X_sample, sample_path
+
+
+# ── Worker functions ─────────────────────────────────────────────────────
+
+def _worker_init_constrained(model_path, sample_path, meta_json, config_path, total_cfs):
     """Initialize per-worker state for constrained evaluation."""
-    global _worker_gen, _worker_engine
+    global _worker_gen, _worker_engine, _worker_total_cfs
     import joblib
     from src.recourse_generator import RecourseGenerator
     from src.constraint_engine import ConstraintEngine
 
     model = joblib.load(model_path)
-    X_train = pd.read_parquet(X_train_path)
+    X_sample = pd.read_parquet(sample_path)
     meta = json.loads(meta_json)
-    _worker_gen = RecourseGenerator(model, X_train, meta, config_path=config_path)
+    _worker_gen = RecourseGenerator(model, X_sample, meta, config_path=config_path)
     _worker_engine = ConstraintEngine(config_path)
+    _worker_total_cfs = total_cfs
 
 
 def _worker_constrained(user_row_json):
     """Process one user through the constrained system."""
-    global _worker_gen, _worker_engine
+    global _worker_gen, _worker_engine, _worker_total_cfs
     from io import StringIO
     user_row = pd.read_json(StringIO(user_row_json), typ='series')
     query = pd.DataFrame([user_row])
 
     try:
-        result = _worker_gen.generate(query, verbose=False)
+        result = _worker_gen.generate(query, total_cfs=_worker_total_cfs, verbose=False)
         user_dict = result.to_dict()
 
-        # Count violation types
-        violations_by_type = {"immutable": 0, "monotonicity": 0, "integer": 0, "value": 0}
+        violation_types = {"immutable": 0, "monotonicity": 0, "integer": 0, "value": 0}
         for v in result.violations:
             if "IMMUTABLE" in v:
-                violations_by_type["immutable"] += 1
+                violation_types["immutable"] += 1
             elif "MONOTONICITY" in v:
-                violations_by_type["monotonicity"] += 1
+                violation_types["monotonicity"] += 1
             elif "INTEGER" in v:
-                violations_by_type["integer"] += 1
+                violation_types["integer"] += 1
             elif "VALUE" in v:
-                violations_by_type["value"] += 1
+                violation_types["value"] += 1
 
-        user_dict["violation_types"] = violations_by_type
+        user_dict["violation_types"] = violation_types
         return user_dict
 
     except Exception as e:
@@ -77,18 +138,18 @@ def _worker_constrained(user_row_json):
         }
 
 
-def _worker_init_naive(model_path, X_train_path, meta_json, config_path):
+def _worker_init_naive(model_path, sample_path, meta_json, config_path, total_cfs):
     """Initialize per-worker state for naive evaluation."""
-    global _naive_model, _naive_dice_data, _naive_dice_model, _naive_engine
+    global _naive_model, _naive_dice_data, _naive_dice_model, _naive_engine, _naive_total_cfs
     import joblib
     import dice_ml
     from src.constraint_engine import ConstraintEngine
 
     model = joblib.load(model_path)
-    X_train = pd.read_parquet(X_train_path)
+    X_sample = pd.read_parquet(sample_path)
     meta = json.loads(meta_json)
 
-    train_with_target = X_train.copy()
+    train_with_target = X_sample.copy()
     train_with_target["loan_status"] = 0
     _naive_dice_data = dice_ml.Data(
         dataframe=train_with_target,
@@ -98,21 +159,22 @@ def _worker_init_naive(model_path, X_train_path, meta_json, config_path):
     _naive_dice_model = dice_ml.Model(model=model, backend="sklearn")
     _naive_model = model
     _naive_engine = ConstraintEngine(config_path)
+    _naive_total_cfs = total_cfs
 
 
 def _worker_naive(user_row_json):
     """Process one user through naive DiCE (no constraints)."""
-    global _naive_model, _naive_dice_data, _naive_dice_model, _naive_engine
+    global _naive_model, _naive_dice_data, _naive_dice_model, _naive_engine, _naive_total_cfs
     import dice_ml
-
     from io import StringIO
+
     user_row = pd.read_json(StringIO(user_row_json), typ='series')
     query = pd.DataFrame([user_row])
 
     try:
         exp = dice_ml.Dice(_naive_dice_data, _naive_dice_model, method="genetic")
         dice_result = exp.generate_counterfactuals(
-            query_instances=query, total_CFs=3, desired_class=0
+            query_instances=query, total_CFs=_naive_total_cfs, desired_class=0
         )
         cf_list = dice_result.cf_examples_list[0]
 
@@ -171,18 +233,18 @@ def aggregate_results(per_user):
     found = [r for r in per_user if r["has_recourse"]]
     valid = [r for r in found if r["is_valid"]]
     violated = [r for r in found if r["num_violations"] > 0]
-    costs = [r["total_cost"] for r in found if r["total_cost"] is not None and r["total_cost"] < float("inf")]
+    costs = [r["total_cost"] for r in found
+             if r["total_cost"] is not None and r["total_cost"] < float("inf")]
     sparsities = [r["num_features_changed"] for r in found]
     confidences = [r["confidence"] for r in found]
 
-    # Sum violation types
     violation_counts = {"immutable": 0, "monotonicity": 0, "integer": 0, "value": 0}
     for r in per_user:
         for vtype, count in r.get("violation_types", {}).items():
             violation_counts[vtype] += count
 
-    # Strip violation_types from per_user before saving (redundant)
-    clean_per_user = [{k: v for k, v in r.items() if k != "violation_types"} for r in per_user]
+    clean_per_user = [{k: v for k, v in r.items() if k != "violation_types"}
+                      for r in per_user]
 
     return {
         "coverage": len(found) / len(per_user) * 100 if per_user else 0,
@@ -200,17 +262,24 @@ def aggregate_results(per_user):
 
 def main():
     parser = argparse.ArgumentParser(description="Pre-compute batch evaluation")
-    parser.add_argument("--n-users", type=int, default=1000)
+    parser.add_argument("--n-users", type=int, default=200)
     parser.add_argument("--workers", type=int, default=None,
-                        help="Number of parallel workers (default: CPU cores - 2)")
+                        help="Parallel workers (default: CPU cores - 2, max 4 on 8GB)")
+    parser.add_argument("--total-cfs", type=int, default=1,
+                        help="Counterfactuals per DiCE call (default: 1 for speed)")
+    parser.add_argument("--sample-size", type=int, default=10000,
+                        help="Stratified subsample size for DiCE (default: 10000)")
+    parser.add_argument("--skip-naive", action="store_true",
+                        help="Reuse cached naive results from previous run")
     args = parser.parse_args()
 
-    n_workers = args.workers or max(1, mp.cpu_count() - 2)
-    print(f"Using {n_workers} parallel workers (detected {mp.cpu_count()} CPU cores)")
+    n_workers = args.workers or min(4, max(1, mp.cpu_count() - 2))
+    print(f"Config: {args.n_users} users, {n_workers} workers, "
+          f"{args.total_cfs} CFs/call, {args.sample_size} sample rows")
 
     start = time.time()
 
-    # Load everything in the main process
+    # Load data in main process
     from src.data_loader import load_and_clean_data, get_rejected_users
     from src.target_model import load_model
 
@@ -219,18 +288,16 @@ def main():
     y_pred = model.predict(X_test)
 
     rejected_X, rejected_y = get_rejected_users(X_test, y_test, y_pred, n=args.n_users)
-    print(f"Evaluating {len(rejected_X)} rejected users")
+    print(f"Evaluating {len(rejected_X)} rejected users\n")
 
-    # Serialize data for workers (avoid pickling sklearn models)
+    # Create memory-efficient DiCE sample
+    print("Creating DiCE training sample...")
+    _, sample_path = create_dice_sample(X_train, y_train, meta, args.sample_size)
+
     model_path = str(Path("models/credit_model.joblib").resolve())
     config_path = str(Path("configs/feature_config.yaml").resolve())
-
-    # Save X_train as parquet for workers to load
-    worker_train_path = str(Path("data/_worker_X_train.parquet").resolve())
-    X_train.to_parquet(worker_train_path)
     meta_json = json.dumps(meta)
 
-    # Serialize each user row as JSON
     user_jsons = [rejected_X.iloc[i].to_json() for i in range(len(rejected_X))]
 
     # ── Constrained evaluation ───────────────────────────────────────
@@ -242,36 +309,68 @@ def main():
     with mp.Pool(
         n_workers,
         initializer=_worker_init_constrained,
-        initargs=(model_path, worker_train_path, meta_json, config_path),
+        initargs=(model_path, sample_path, meta_json, config_path, args.total_cfs),
     ) as pool:
-        constrained_per_user = list(pool.imap(
-            _worker_constrained, user_jsons, chunksize=4
-        ))
+        constrained_per_user = []
+        for i, result in enumerate(pool.imap(_worker_constrained, user_jsons, chunksize=2)):
+            constrained_per_user.append(result)
+            if (i + 1) % 25 == 0 or i + 1 == len(user_jsons):
+                elapsed = time.time() - t0
+                rate = (i + 1) / elapsed * 60
+                eta = (len(user_jsons) - i - 1) / rate if rate > 0 else 0
+                print(f"  [{i+1}/{len(user_jsons)}] "
+                      f"{rate:.0f} users/min, ETA: {eta:.1f} min")
 
-    constrained_elapsed = time.time() - t0
-    print(f"  Constrained done in {constrained_elapsed/60:.1f} min")
+    print(f"  Constrained done in {(time.time() - t0)/60:.1f} min")
 
     # ── Naive evaluation ─────────────────────────────────────────────
-    print(f"\n{'=' * 60}")
-    print("NAIVE DiCE EVALUATION (no constraints)")
-    print(f"{'=' * 60}")
+    out_path = Path("results/batch_eval.json")
+    naive = None
 
-    t0 = time.time()
-    with mp.Pool(
-        n_workers,
-        initializer=_worker_init_naive,
-        initargs=(model_path, worker_train_path, meta_json, config_path),
-    ) as pool:
-        naive_per_user = list(pool.imap(
-            _worker_naive, user_jsons, chunksize=4
-        ))
+    if args.skip_naive and out_path.exists():
+        print(f"\n{'=' * 60}")
+        print("NAIVE: Reusing cached results from previous run")
+        print(f"{'=' * 60}")
+        with open(out_path) as f:
+            old_data = json.load(f)
+        if "naive" in old_data and len(old_data["naive"].get("per_user", [])) >= len(user_jsons):
+            naive = old_data["naive"]
+            # Trim to current n_users
+            naive["per_user"] = naive["per_user"][:len(user_jsons)]
+            naive = aggregate_results([
+                {**u, "violation_types": {"immutable": 0, "monotonicity": 0, "integer": 0, "value": 0}}
+                for u in naive["per_user"]
+            ])
+            print(f"  Loaded {len(naive['per_user'])} cached naive results")
+        else:
+            print("  Cache insufficient, running fresh naive evaluation...")
 
-    naive_elapsed = time.time() - t0
-    print(f"  Naive done in {naive_elapsed/60:.1f} min")
+    if naive is None:
+        print(f"\n{'=' * 60}")
+        print("NAIVE DiCE EVALUATION (no constraints)")
+        print(f"{'=' * 60}")
+
+        t0 = time.time()
+        with mp.Pool(
+            n_workers,
+            initializer=_worker_init_naive,
+            initargs=(model_path, sample_path, meta_json, config_path, args.total_cfs),
+        ) as pool:
+            naive_per_user = []
+            for i, result in enumerate(pool.imap(_worker_naive, user_jsons, chunksize=2)):
+                naive_per_user.append(result)
+                if (i + 1) % 25 == 0 or i + 1 == len(user_jsons):
+                    elapsed = time.time() - t0
+                    rate = (i + 1) / elapsed * 60
+                    eta = (len(user_jsons) - i - 1) / rate if rate > 0 else 0
+                    print(f"  [{i+1}/{len(user_jsons)}] "
+                          f"{rate:.0f} users/min, ETA: {eta:.1f} min")
+
+        print(f"  Naive done in {(time.time() - t0)/60:.1f} min")
+        naive = aggregate_results(naive_per_user)
 
     # ── Aggregate and save ───────────────────────────────────────────
     constrained = aggregate_results(constrained_per_user)
-    naive = aggregate_results(naive_per_user)
 
     output = {
         "n_users": len(rejected_X),
@@ -280,13 +379,12 @@ def main():
         "elapsed_seconds": time.time() - start,
     }
 
-    out_path = Path("results/batch_eval.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w") as f:
         json.dump(output, f, indent=2, default=str)
 
-    # Cleanup worker data
-    Path(worker_train_path).unlink(missing_ok=True)
+    # Cleanup temp sample
+    Path(sample_path).unlink(missing_ok=True)
 
     elapsed = time.time() - start
     print(f"\n{'=' * 60}")
