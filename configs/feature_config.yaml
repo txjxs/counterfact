@@ -1,0 +1,193 @@
+# Feature Configuration for LendingClub Recourse System
+# ======================================================
+# This file defines ALL domain knowledge about features:
+# which are immutable, how costly they are to change,
+# what ranges are realistic, and causal dependencies.
+
+# ---- Feature Classification ----
+# Every feature falls into one of these categories:
+#   immutable  → cannot be changed (protected attributes)
+#   increasing → can only go UP (age, income)
+#   actionable → can be changed freely within permitted range
+#   target     → the label column (not a feature)
+
+features:
+  # --- Immutable Features (CANNOT be changed) ---
+  home_ownership:
+    type: categorical
+    actionability: immutable
+    reason: "Protected/structural attribute"
+
+  fico_range_low:
+    type: continuous
+    actionability: immutable
+    reason: "FICO score assigned by credit bureau — strongest predictor (EDA: r=-0.13 with default)"
+
+  fico_range_high:
+    type: continuous
+    actionability: immutable
+    reason: "FICO score upper bound assigned by credit bureau"
+
+  # --- Increasing-Only Features ---
+  annual_inc:
+    type: continuous
+    actionability: increasing
+    cost_weight: 50
+    permitted_range_mode: relative  # range is relative to current value
+    permitted_range: [0, 50000]     # can increase by at most $50k
+    reason: "Income can realistically increase but not decrease"
+
+  # --- Actionable Continuous Features ---
+  loan_amnt:
+    type: continuous
+    actionability: actionable
+    cost_weight: 5
+    permitted_range: [1000, 40000]
+    reason: "Applicant chooses loan amount"
+
+  term:
+    type: continuous
+    actionability: actionable
+    cost_weight: 1
+    permitted_values: [36, 60]  # LendingClub only offers 36 or 60 month terms
+    reason: "Applicant chooses between 36 or 60 months"
+
+  int_rate:
+    type: continuous
+    actionability: immutable
+    reason: "Set by lender, not controllable by applicant"
+
+  installment:
+    type: continuous
+    actionability: immutable
+    reason: "Derived from loan_amnt, term, and int_rate — controlled by causal link"
+
+  dti:
+    type: continuous
+    actionability: actionable
+    cost_weight: 20
+    permitted_range: [0, 50]
+    reason: "Debt-to-income ratio changes with debt payoff or income increase"
+
+  revol_bal:
+    type: continuous
+    actionability: actionable
+    cost_weight: 15
+    permitted_range: [0, 100000]
+    reason: "Revolving balance can be paid down"
+
+  revol_util:
+    type: continuous
+    actionability: actionable
+    cost_weight: 10
+    permitted_range: [0, 100]
+    reason: "Utilization ratio improves with payoff"
+
+  total_acc:
+    type: continuous
+    actionability: increasing
+    cost_weight: 8
+    permitted_range_mode: relative
+    permitted_range: [0, 5]  # can open at most 5 more accounts
+    reason: "Can open new accounts but not close history"
+
+  open_acc:
+    type: continuous
+    actionability: actionable
+    cost_weight: 5
+    permitted_range: [1, 30]
+    reason: "Number of open credit lines"
+
+  pub_rec:
+    type: continuous
+    actionability: immutable
+    reason: "Public records cannot be removed by the applicant"
+
+  delinq_2yrs:
+    type: continuous
+    actionability: immutable
+    reason: "Historical delinquencies cannot be undone"
+
+  inq_last_6mths:
+    type: continuous
+    actionability: immutable
+    reason: "Past inquiries already happened"
+
+  emp_length:
+    type: continuous
+    actionability: increasing
+    cost_weight: 30
+    permitted_range_mode: relative
+    permitted_range: [0, 3]  # can increase by up to 3 years
+    reason: "Employment length only goes up over time"
+
+  # --- Actionable Categorical Features ---
+  purpose:
+    type: categorical
+    actionability: actionable
+    cost_weight: 2
+    reason: "Applicant chooses loan purpose"
+
+  verification_status:
+    type: categorical
+    actionability: immutable
+    reason: "Controlled by lender verification process"
+
+  grade:
+    type: categorical
+    actionability: immutable
+    reason: "Assigned by LendingClub's internal model"
+
+  sub_grade:
+    type: categorical
+    actionability: immutable
+    reason: "Assigned by LendingClub's internal model"
+
+# ---- Causal Linkages ----
+# When the optimizer changes feature A, feature B must be recalculated.
+# These are applied as POST-PROCESSING after DiCE generates a counterfactual.
+# Format: if feature X changes, recompute feature Y using the given formula.
+
+causal_links:
+  - trigger: loan_amnt
+    affected: installment
+    formula: "loan_amnt * (int_rate/100/12) / (1 - (1 + int_rate/100/12)**(-term))"
+    description: "Monthly payment = standard amortization formula"
+
+  - trigger: revol_bal
+    affected: revol_util
+    formula: "revol_bal / credit_limit * 100"
+    description: "Utilization = balance / credit limit"
+    notes: "credit_limit must be computed from original revol_bal/revol_util"
+
+# ---- Categorical Ordering ----
+# For ordinal categoricals, defines valid progression paths.
+# The system will NOT suggest jumping from index 0 to index 4 directly.
+
+categorical_ordering:
+  # No ordinal categoricals in the selected LendingClub feature set,
+  # but this is where you'd define them for other datasets.
+  # Example for Adult Income dataset:
+  # education: ["HS-grad", "Some-college", "Assoc", "Bachelors", "Masters", "Prof-school"]
+  pass: true
+
+# ---- Integer Constraints ----
+# Features that must be whole numbers (no "2.5 credit lines").
+
+integer_features:
+  - term
+  - open_acc
+  - total_acc
+  - pub_rec
+  - delinq_2yrs
+  - inq_last_6mths
+  - emp_length
+  - fico_range_low
+  - fico_range_high
+
+# ---- Target Variable ----
+target:
+  name: loan_status
+  positive_class: 0      # 0 = Fully Paid (approved/good outcome)
+  negative_class: 1      # 1 = Charged Off (default/bad outcome)
+  description: "We want recourse to flip prediction from default (1) to fully paid (0)"
