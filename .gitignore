@@ -15,7 +15,7 @@ env/
 data/
 
 # Models (large binary files)
-models/*.joblib
+# models/*.joblib
 
 # Jupyter
 .ipynb_checkpoints/
